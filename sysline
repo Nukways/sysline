@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+import argparse
+import glob
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+from collections import deque
+import psutil
+
+IGNORED_PROCS = {
+    "systemd", "kthreadd", "kworker", "ksoftirqd", "migration",
+    "rcu_sched", "dbus-daemon", "pipewire", "wireplumber",
+    "Xorg", "Xwayland", "kwin_wayland", "plasmashell", "Hyprland",
+    "gnome-shell", "gvfsd", "udisksd", "polkitd", "python3", "sysline",
+    "sd-pam", "at-spi-bus-launcher", "xdg-desktop-portal", "nvtop"
+}
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+BAR_STYLES = {
+    "block": ("█", "░"),
+    "braille": ("⣿", "⣀"),
+    "pipe": ("|", "·"),
+    "capsule": ("▰", "▱"),
+    "slash": ("/", "░"),
+    "thin": ("━", "─"),
+}
+BAR_NAMES = list(BAR_STYLES.keys())
+GRAPH_MODES = ["braille", "blocks", "off"]
+RATES_MS = [200, 400, 600, 800, 1000, 1500, 2000, 3000]
+
+BRAILLE_L = (0x01, 0x02, 0x04, 0x40)
+BRAILLE_R = (0x08, 0x10, 0x20, 0x80)
+BLOCKS = " ▁▂▃▄▅▆▇█"
+
+THEMES = {
+    "cyberpunk": {
+        "border": "\033[38;5;238m", "title": "\033[38;5;51m",
+        "cpu": "\033[38;5;45m", "gpu": "\033[38;5;213m",
+        "ram": "\033[38;5;84m", "top": "\033[38;5;220m",
+        "text": "\033[38;5;252m", "muted": "\033[38;5;242m",
+        "ok": "\033[38;5;84m", "warn": "\033[38;5;221m", "hot": "\033[38;5;203m",
+    },
+    "dracula": {
+        "border": "\033[38;5;61m", "title": "\033[38;5;141m",
+        "cpu": "\033[38;5;117m", "gpu": "\033[38;5;212m",
+        "ram": "\033[38;5;228m", "top": "\033[38;5;84m",
+        "text": "\033[38;5;255m", "muted": "\033[38;5;103m",
+        "ok": "\033[38;5;84m", "warn": "\033[38;5;228m", "hot": "\033[38;5;203m",
+    },
+    "catppuccin": {
+        "border": "\033[38;5;60m", "title": "\033[38;5;183m",
+        "cpu": "\033[38;5;111m", "gpu": "\033[38;5;216m",
+        "ram": "\033[38;5;116m", "top": "\033[38;5;150m",
+        "text": "\033[38;5;189m", "muted": "\033[38;5;103m",
+        "ok": "\033[38;5;150m", "warn": "\033[38;5;223m", "hot": "\033[38;5;211m",
+    },
+    "matrix": {
+        "border": "\033[38;5;22m", "title": "\033[38;5;46m",
+        "cpu": "\033[38;5;40m", "gpu": "\033[38;5;82m",
+        "ram": "\033[38;5;48m", "top": "\033[38;5;118m",
+        "text": "\033[38;5;157m", "muted": "\033[38;5;28m",
+        "ok": "\033[38;5;46m", "warn": "\033[38;5;190m", "hot": "\033[38;5;196m",
+    },
+    "nord": {
+        "border": "\033[38;5;60m", "title": "\033[38;5;110m",
+        "cpu": "\033[38;5;81m", "gpu": "\033[38;5;109m",
+        "ram": "\033[38;5;108m", "top": "\033[38;5;179m",
+        "text": "\033[38;5;254m", "muted": "\033[38;5;67m",
+        "ok": "\033[38;5;108m", "warn": "\033[38;5;222m", "hot": "\033[38;5;174m",
+    },
+    "gruvbox": {
+        "border": "\033[38;5;239m", "title": "\033[38;5;214m",
+        "cpu": "\033[38;5;142m", "gpu": "\033[38;5;208m",
+        "ram": "\033[38;5;108m", "top": "\033[38;5;109m",
+        "text": "\033[38;5;223m", "muted": "\033[38;5;245m",
+        "ok": "\033[38;5;142m", "warn": "\033[38;5;214m", "hot": "\033[38;5;167m",
+    },
+}
+THEME_NAMES = list(THEMES.keys())
+
+STRINGS = {
+    "en": {
+        "style": "style", "size": "size", "lang": "lang", "pause": "pause", "exit": "exit",
+        "paused": "PAUSED", "cpu": "CPU", "gpu": "GPU", "ram": "MEMORY // RAM & SWAP",
+        "top": "TOP APPS // USER SPACE", "load": "Load:       ", "temp": "Temperature:",
+        "usage": "Usage:      ", "culprit": "Top load:", "mem_culprit": "Top RAM:",
+        "idle": "idle", "no_apps": "No active user processes", "uptime": "Uptime",
+        "settings": "APPEARANCE & GRAPH SETTINGS", "tab_theme": "1. COLOR THEME",
+        "tab_bar": "2. BAR, GRAPH & SPEED", "bar_lbl": "Bar Style:",
+        "graph_lbl": "Graph Mode:", "height_lbl": "Height:", "rate_lbl": "Refresh:",
+        "hint": "←/→ tab │ ↑/↓ select │ +/- height │ [/] speed │ Enter save │ Esc close",
+        "themes": {
+            "cyberpunk": "Cyan, magenta, and amber accents",
+            "dracula": "Purple and pink with mint highlights",
+            "catppuccin": "Pastel Mocha palette",
+            "matrix": "Classic green monochrome",
+            "nord": "Arctic blue and frost tones",
+            "gruvbox": "Retro amber and olive palette",
+        },
+        "bars": {
+            "block": "Solid blocks", "braille": "btop Braille dots",
+            "pipe": "Vertical lines", "capsule": "Rounded segments",
+            "slash": "Diagonal slashes", "thin": "Thin line",
+        },
+        "graphs": {"braille": "Braille wave", "blocks": "Equalizer bars", "off": "Hidden"},
+    },
+    "ru": {
+        "style": "стиль", "size": "размер", "lang": "язык", "pause": "пауза", "exit": "выход",
+        "paused": "ПАУЗА", "cpu": "CPU // ПРОЦЕССОР", "gpu": "GPU", "ram": "ПАМЯТЬ // RAM И SWAP",
+        "top": "TOP APPS // ПРОГРАММЫ", "load": "Нагрузка:   ", "temp": "Температура:",
+        "usage": "Занято:     ", "culprit": "Нагружает:", "mem_culprit": "Больше всех:",
+        "idle": "простой", "no_apps": "Нет активных пользовательских программ", "uptime": "Аптайм",
+        "settings": "НАСТРОЙКИ ВНЕШНЕГО ВИДА", "tab_theme": "1. ЦВЕТОВАЯ ТЕМА",
+        "tab_bar": "2. ПОЛОСКИ, ГРАФИК И СКОРОСТЬ", "bar_lbl": "Шкала:",
+        "graph_lbl": "График:", "height_lbl": "Высота:", "rate_lbl": "Интервал:",
+        "hint": "←/→ вкладка │ ↑/↓ выбор │ +/- высота │ [/] скорость │ Enter сохр. │ Esc",
+        "themes": {
+            "cyberpunk": "Неоновый бирюзовый, розовый и янтарный",
+            "dracula": "Фиолетово-розовая с мятным акцентом",
+            "catppuccin": "Пастельная палитра Mocha",
+            "matrix": "Классический зелёный монохром",
+            "nord": "Арктическая сине-голубая гамма",
+            "gruvbox": "Тёплая ретро-палитра",
+        },
+        "bars": {
+            "block": "Сплошные блоки", "braille": "Точки Брайля (btop)",
+            "pipe": "Вертикальные штрихи", "capsule": "Скруглённые капсулы",
+            "slash": "Диагональные штрихи", "thin": "Тонкая линия",
+        },
+        "graphs": {"braille": "Волна Брайля", "blocks": "Столбики", "off": "Скрыт"},
+    },
+}
+
+CONFIG_PATH = os.path.expanduser("~/.config/sysline/config.json")
+OLD_TTY = None
+
+
+def load_config():
+    cfg = {"theme": "cyberpunk", "bar": "braille", "graph": "braille", "height": 3, "rate": 800, "lang": "en"}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("theme") in THEMES:
+            cfg["theme"] = data["theme"]
+        if data.get("bar") in BAR_STYLES:
+            cfg["bar"] = data["bar"]
+        if data.get("graph") in GRAPH_MODES:
+            cfg["graph"] = data["graph"]
+        if isinstance(data.get("height"), int) and 1 <= data["height"] <= 8:
+            cfg["height"] = data["height"]
+        if isinstance(data.get("rate"), int) and 100 <= data["rate"] <= 10000:
+            cfg["rate"] = data["rate"]
+        if data.get("lang") in STRINGS:
+            cfg["lang"] = data["lang"]
+    except OSError:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except OSError:
+        pass
+
+
+def restore_tty():
+    if OLD_TTY is not None and sys.stdin.isatty():
+        try:
+            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, OLD_TTY)
+        except termios.error:
+            pass
+    sys.stdout.write("\033[?25h\033[?1049l")
+    sys.stdout.flush()
+
+
+def handle_exit(*_):
+    restore_tty()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, handle_exit)
+signal.signal(signal.SIGTERM, handle_exit)
+
+
+def vlen(text):
+    return len(ANSI_RE.sub("", text))
+
+
+def level_color(val, theme, warn=65, hot=85):
+    if val is None:
+        return theme["muted"]
+    if val >= hot:
+        return theme["hot"]
+    if val >= warn:
+        return theme["warn"]
+    return theme["ok"]
+
+
+def fmt_temp(temp, theme):
+    if temp is None:
+        return f"{theme['muted']}N/A{RESET}"
+    t = int(round(temp))
+    return f"{BOLD}{level_color(t, theme, 70, 85)}{t}°C{RESET}"
+
+
+def fmt_bytes(num):
+    gb = num / (1024 ** 3)
+    return f"{gb:.1f} GB" if gb >= 1.0 else f"{num / (1024 ** 2):.0f} MB"
+
+
+def render_bar(pct, width, theme, style="braille"):
+    width = max(10, width)
+    fill_ch, empty_ch = BAR_STYLES.get(style, BAR_STYLES["braille"])
+    if pct is None:
+        return f"{theme['muted']}{empty_ch * width}{RESET}"
+    val = min(max(pct, 0.0), 100.0)
+    filled = int(round((val / 100.0) * width))
+    col = level_color(val, theme, 60, 85)
+    return f"{col}{fill_ch * filled}{theme['border']}{empty_ch * (width - filled)}{RESET}"
+
+
+def render_graph(history, width, height, theme, mode, accent):
+    if mode == "off" or height <= 0 or width <= 2:
+        return []
+
+    data = list(history)
+    rows = []
+
+    if mode == "braille":
+        samples = width * 2
+        dots = height * 4
+        padded = ([0.0] * (samples - len(data)) + data)[-samples:]
+
+        for r in range(height):
+            row_idx = height - 1 - r
+            ratio = (row_idx + 1) / height
+            col = theme["hot"] if (height >= 3 and ratio > 0.8) else (theme["warn"] if (height >= 2 and ratio > 0.55) else accent)
+            line = []
+            for c in range(width):
+                hl = max(1, int(round((min(max(padded[c * 2], 0.0), 100.0) / 100.0) * dots)))
+                hr = max(1, int(round((min(max(padded[c * 2 + 1], 0.0), 100.0) / 100.0) * dots)))
+                code = 0x2800
+                for d in range(4):
+                    lvl = row_idx * 4 + (3 - d) + 1
+                    if hl >= lvl:
+                        code |= BRAILLE_L[d]
+                    if hr >= lvl:
+                        code |= BRAILLE_R[d]
+                line.append(" " if code == 0x2800 else f"{col}{chr(code)}{RESET}")
+            rows.append("".join(line))
+        return rows
+
+    padded = ([0.0] * (width - len(data)) + data)[-width:]
+    levels = height * 8
+    for r in range(height):
+        row_idx = height - 1 - r
+        ratio = (row_idx + 1) / height
+        col = theme["hot"] if (height >= 3 and ratio > 0.8) else (theme["warn"] if (height >= 2 and ratio > 0.55) else accent)
+        line = []
+        for val in padded:
+            lvl = max(1, int(round((min(max(val, 0.0), 100.0) / 100.0) * levels))) - row_idx * 8
+            if lvl <= 0:
+                line.append(" ")
+            elif lvl >= 8:
+                line.append(f"{col}█{RESET}")
+            else:
+                line.append(f"{col}{BLOCKS[lvl]}{RESET}")
+        rows.append("".join(line))
+    return rows
+
+
+def get_cpu():
+    usage = psutil.cpu_percent(interval=None)
+    temp = None
+    temps = psutil.sensors_temperatures()
+    if temps:
+        for sensor in ("coretemp", "k10temp", "zenpower", "acpitz"):
+            if temps.get(sensor):
+                temp = max(e.current for e in temps[sensor])
+                break
+    freq = ""
+    try:
+        f = psutil.cpu_freq()
+        if f and f.current > 0:
+            freq = f"{f.current / 1000.0:.2f} GHz"
+    except Exception:
+        pass
+    return usage, temp, freq
+
+
+def get_top_gpu_proc():
+    my_pid = os.getpid()
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "pmon", "-c", "1", "-s", "um"],
+                text=True, timeout=0.6, stderr=subprocess.DEVNULL
+            )
+            best, best_score = None, -1
+            for line in out.splitlines():
+                if line.startswith("#") or not line.strip():
+                    continue
+                parts = line.split()
+                if len(parts) >= 9 and parts[1].isdigit() and int(parts[1]) != my_pid:
+                    sm = int(parts[3]) if parts[3].isdigit() else 0
+                    fb = int(parts[7]) if parts[7].isdigit() else 0
+                    cmd = parts[8]
+                    if cmd not in IGNORED_PROCS and (sm > 0 or fb > 0):
+                        score = sm * 10000 + fb
+                        if score > best_score:
+                            best_score = score
+                            tags = ([f"{sm}% GPU"] if sm > 0 else []) + ([f"{fb} MB"] if fb > 0 else [])
+                            best = f"{cmd} ({', '.join(tags)})"
+            if best:
+                return best
+        except Exception:
+            pass
+
+    users = []
+    for p in psutil.process_iter(["pid", "name", "username", "cpu_percent"]):
+        try:
+            info = p.info
+            if info["pid"] == my_pid or info["pid"] < 1000 or info["username"] == "root":
+                continue
+            if info["name"] in IGNORED_PROCS:
+                continue
+            for fd in os.listdir(f"/proc/{info['pid']}/fd"):
+                if "/dev/dri/renderD" in os.readlink(f"/proc/{info['pid']}/fd/{fd}"):
+                    users.append((info["name"], info["cpu_percent"] or 0.0))
+                    break
+        except Exception:
+            continue
+    if users:
+        users.sort(key=lambda x: x[1], reverse=True)
+        return users[0][0]
+    return None
+
+
+def get_gpu():
+    culprit = get_top_gpu_proc()
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name,utilization.gpu,temperature.gpu", "--format=csv,noheader,nounits"],
+                text=True, timeout=0.5
+            ).strip()
+            name, util, temp = [x.strip() for x in out.split(",")]
+            return name, float(util), float(temp), culprit
+        except Exception:
+            pass
+
+    try:
+        busy = glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")
+        temp = glob.glob("/sys/class/drm/card*/device/hwmon/hwmon*/temp1_input")
+        u = float(open(busy[0]).read().strip()) if busy else None
+        t = float(open(temp[0]).read().strip()) / 1000.0 if temp else None
+        return "Integrated / AMD GPU", u, t, culprit
+    except Exception:
+        return "GPU", None, None, culprit
+
+
+def get_procs(limit=8):
+    cpu_map, ram_map = {}, {}
+    cores = psutil.cpu_count() or 1
+    my_pid = os.getpid()
+
+    for p in psutil.process_iter(["pid", "name", "username", "cpu_percent", "memory_info"]):
+        try:
+            info = p.info
+            name = info["name"] or ""
+            if info["pid"] == my_pid or info["pid"] < 1000 or info["username"] == "root":
+                continue
+            if name in IGNORED_PROCS or name.startswith("kworker"):
+                continue
+            cpu = (info["cpu_percent"] or 0.0) / cores
+            if cpu >= 0.1:
+                cpu_map[name] = cpu_map.get(name, 0.0) + cpu
+            if info["memory_info"] and info["memory_info"].rss > 0:
+                ram_map[name] = ram_map.get(name, 0) + info["memory_info"].rss
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    top_cpu = sorted(cpu_map.items(), key=lambda x: x[1], reverse=True)[:limit]
+    top_ram = sorted(ram_map.items(), key=lambda x: x[1], reverse=True)
+    return top_cpu, (top_ram[0] if top_ram else None)
+
+
+def get_uptime():
+    try:
+        secs = int(time.time() - psutil.boot_time())
+        d, rem = divmod(secs, 86400)
+        h, rem = divmod(rem, 3600)
+        m, _ = divmod(rem, 60)
+        return f"{d}d {h}h {m}m" if d > 0 else f"{h}h {m}m"
+    except Exception:
+        return "N/A"
+
+
+def collect():
+    cpu_u, cpu_t, cpu_f = get_cpu()
+    gpu_n, gpu_u, gpu_t, gpu_p = get_gpu()
+    top_cpu, top_ram = get_procs()
+    return {
+        "cpu_u": cpu_u, "cpu_t": cpu_t, "cpu_f": cpu_f,
+        "gpu_n": gpu_n, "gpu_u": gpu_u, "gpu_t": gpu_t, "gpu_p": gpu_p,
+        "vm": psutil.virtual_memory(), "sm": psutil.swap_memory(),
+        "top_cpu": top_cpu, "top_ram": top_ram, "uptime": get_uptime(),
+    }
+
+
+def make_box(title, color, lines, width, theme):
+    inner = width - 4
+    head = f" {BOLD}{color}{title}{RESET} "
+    fill = max(0, width - 3 - vlen(head))
+    out = [f"{theme['border']}╭─{head}{theme['border']}{'─' * fill}╮{RESET}"]
+    for line in lines:
+        out.append(f"{theme['border']}│{RESET} {line}{' ' * max(0, inner - vlen(line))} {theme['border']}│{RESET}")
+    out.append(f"{theme['border']}╰{'─' * (width - 2)}╯{RESET}")
+    return out
+
+
+def draw(state, cpu_hist, gpu_hist, cfg, ui):
+    t_name = THEME_NAMES[ui["t_cur"]] if (ui["menu"] and ui["tab"] == 0) else cfg["theme"]
+    b_name = BAR_NAMES[ui["b_cur"]] if (ui["menu"] and ui["tab"] == 1) else cfg["bar"]
+    g_mode = GRAPH_MODES[ui["g_cur"]] if (ui["menu"] and ui["tab"] == 1) else cfg["graph"]
+
+    th = THEMES[t_name]
+    s = STRINGS[cfg["lang"]]
+    cols, rows = shutil.get_terminal_size((80, 32))
+    w = max(78, min(cols - 2, 120))
+    inner = w - 4
+    bar_w = max(15, w - 36)
+
+    badge = f" {BOLD}{th['warn']}[{s['paused']}]{RESET}" if ui["paused"] else ""
+    h_left = f"{BOLD}{th['title']}◈ SYSLINE{RESET} {th['muted']}[{th['text']}{t_name}{th['muted']} · {th['text']}{cfg['lang'].upper()}{th['muted']}]{RESET}{badge}"
+    h_right = (
+        f"{th['text']}[T]{th['muted']} {s['style']} │ "
+        f"{th['text']}[+/-]{th['muted']} {s['size']}({cfg['height']}) │ "
+        f"{th['text']}[{th['muted']}-{th['text']}] {th['ok']}{cfg['rate']}ms{th['text']} [{th['muted']}+{th['text']}]{RESET} │ "
+        f"{th['text']}[L]{th['muted']} {s['lang']} │ "
+        f"{th['text']}[Space]{th['muted']} {s['pause']} │ "
+        f"{th['text']}[Ctrl+C]{th['muted']} {s['exit']}{RESET}"
+    )
+    header = f" {h_left}{' ' * max(1, w - vlen(h_left) - vlen(h_right))}{h_right}"
+
+    top_cpu = state["top_cpu"]
+    cpu_culprit = f"{BOLD}{th['cpu']}{top_cpu[0][0]}{RESET} {th['muted']}({top_cpu[0][1]:.1f}%){RESET}" if top_cpu else f"{th['muted']}{s['idle']}{RESET}"
+    cpu_title = f"{s['cpu']} ({state['cpu_f']})" if state["cpu_f"] else s["cpu"]
+    cpu_lines = [
+        f"{th['text']}{s['load']}{RESET} {render_bar(state['cpu_u'], bar_w, th, b_name)}  {BOLD}{th['text']}{state['cpu_u']:5.1f}%{RESET}",
+        f"{th['text']}{s['temp']}{RESET} {fmt_temp(state['cpu_t'], th)}   {th['border']}│{RESET}   {th['text']}{s['culprit']}{RESET} {cpu_culprit}",
+    ] + render_graph(cpu_hist, inner, cfg["height"], th, g_mode, th["cpu"])
+    cpu_box = make_box(cpu_title, th["cpu"], cpu_lines, w, th)
+
+    gpu_culprit = f"{BOLD}{th['gpu']}{state['gpu_p']}{RESET}" if state["gpu_p"] else f"{th['muted']}{s['idle']}{RESET}"
+    gpu_val = f"{state['gpu_u']:5.1f}%" if state["gpu_u"] is not None else "  N/A"
+    gpu_lines = [
+        f"{th['text']}{s['load']}{RESET} {render_bar(state['gpu_u'], bar_w, th, b_name)}  {BOLD}{th['text']}{gpu_val}{RESET}",
+        f"{th['text']}{s['temp']}{RESET} {fmt_temp(state['gpu_t'], th)}   {th['border']}│{RESET}   {th['text']}{s['culprit']}{RESET} {gpu_culprit}",
+    ] + render_graph(gpu_hist, inner, cfg["height"], th, g_mode, th["gpu"])
+    gpu_box = make_box(f"{s['gpu']} // {state['gpu_n'].upper()}", th["gpu"], gpu_lines, w, th)
+
+    vm, sm = state["vm"], state["sm"]
+    ram_culprit = f"{BOLD}{th['ram']}{state['top_ram'][0]}{RESET} {th['muted']}({fmt_bytes(state['top_ram'][1])}){RESET}" if state["top_ram"] else f"{th['muted']}N/A{RESET}"
+    swap_txt = f"{fmt_bytes(sm.used)} / {fmt_bytes(sm.total)}" if sm.total > 0 else "off"
+    ram_lines = [
+        f"{th['text']}{s['usage']}{RESET} {render_bar(vm.percent, bar_w, th, b_name)}  {BOLD}{th['text']}{vm.percent:5.1f}%{RESET}",
+        f"{th['text']}RAM:{RESET} {BOLD}{th['ram']}{fmt_bytes(vm.used)} / {fmt_bytes(vm.total)}{RESET}  {th['border']}│{RESET}  {th['text']}Swap:{RESET} {th['muted']}{swap_txt}{RESET}  {th['border']}│{RESET}  {th['text']}{s['mem_culprit']}{RESET} {ram_culprit}",
+    ]
+    ram_box = make_box(s["ram"], th["ram"], ram_lines, w, th)
+
+    if ui["menu"]:
+        t0 = f"{BOLD}{th['title']}[ {s['tab_theme']} ]{RESET}" if ui["tab"] == 0 else f"{th['muted']}  {s['tab_theme']}  {RESET}"
+        t1 = f"{BOLD}{th['title']}[ {s['tab_bar']} ]{RESET}" if ui["tab"] == 1 else f"{th['muted']}  {s['tab_bar']}  {RESET}"
+        m_lines = [f" {t0}    {t1}", f" {th['muted']}{s['hint']}{RESET}", ""]
+
+        if ui["tab"] == 0:
+            for i, name in enumerate(THEME_NAMES):
+                td = THEMES[name]
+                sel = i == ui["t_cur"]
+                ptr = f"{BOLD}{th['title']}▶{RESET}" if sel else " "
+                chk = f"{th['ok']}●{RESET}" if name == cfg["theme"] else f"{th['muted']}○{RESET}"
+                sw = f"{td['title']}██{td['cpu']}██{td['gpu']}██{td['ram']}██{RESET}"
+                lbl = f"{BOLD}{th['title']}{name:<12}{RESET}" if sel else f"{th['text']}{name:<12}{RESET}"
+                m_lines.append(f" {ptr} {chk} {sw}  {lbl} {th['muted']}{s['themes'][name]}{RESET}")
+        else:
+            m_lines.append(f" {BOLD}{th['cpu']}{s['bar_lbl']}{RESET}")
+            for i, name in enumerate(BAR_NAMES):
+                sel = i == ui["b_cur"]
+                ptr = f"{BOLD}{th['title']}▶{RESET}" if sel else " "
+                chk = f"{th['ok']}●{RESET}" if name == cfg["bar"] else f"{th['muted']}○{RESET}"
+                lbl = f"{BOLD}{th['title']}{name:<10}{RESET}" if sel else f"{th['text']}{name:<10}{RESET}"
+                m_lines.append(f" {ptr} {chk} {render_bar(68.0, 14, th, name)}  {lbl} {th['muted']}{s['bars'][name]}{RESET}")
+            m_lines.append("")
+            gm = GRAPH_MODES[ui["g_cur"]]
+            m_lines.append(
+                f" {BOLD}{th['gpu']}{s['graph_lbl']}{RESET} {th['muted']}[G]{RESET} {BOLD}{th['text']}{gm}{RESET} {th['muted']}({s['graphs'][gm]}){RESET}  "
+                f"{th['border']}│{RESET}  {BOLD}{th['ram']}{s['height_lbl']}{RESET} {th['muted']}[+/-]{RESET} {BOLD}{th['text']}{cfg['height']}{RESET}  "
+                f"{th['border']}│{RESET}  {BOLD}{th['title']}{s['rate_lbl']}{RESET} {th['muted']}[/]{RESET} {BOLD}{th['ok']}{cfg['rate']}ms{RESET}"
+            )
+        bottom_box = make_box(s["settings"], th["title"], m_lines, w, th)
+    else:
+        limit = max(2, rows - (15 + (cfg["height"] * 2 if g_mode != "off" else 0)))
+        apps = top_cpu[:limit]
+        app_w = max(10, w - 38)
+        if not apps:
+            t_lines = [f"{th['muted']}{s['no_apps']}{RESET}"]
+        else:
+            t_lines = [
+                f"{th['muted']}{i}.{RESET} {BOLD}{th['top'] if i == 1 else th['text']}{(n[:18] + '…') if len(n) > 19 else f'{n:<19}'}{RESET} "
+                f"{render_bar(c, app_w, th, b_name)} {BOLD}{th['text']}{c:5.1f}%{RESET}"
+                for i, (n, c) in enumerate(apps, 1)
+            ]
+        bottom_box = make_box(s["top"], th["top"], t_lines, w, th)
+
+    try:
+        l1, l5, l15 = os.getloadavg()
+        load_avg = f"{l1:.2f} {l5:.2f} {l15:.2f}"
+    except OSError:
+        load_avg = "N/A"
+    footer = f" {th['muted']}{cfg['rate']}ms │ {s['uptime']}: {th['text']}{state['uptime']}{th['muted']} │ Load Avg: {th['text']}{load_avg}{RESET}"
+
+    lines = [header, ""] + cpu_box + [""] + gpu_box + [""] + ram_box + [""] + bottom_box + [footer]
+    pad_x = " " * max(0, (cols - w) // 2)
+    pad_y = "\n" * max(0, (rows - len(lines)) // 2)
+    sys.stdout.write("\033[H\033[J" + pad_y + "\n".join(pad_x + l for l in lines))
+    sys.stdout.flush()
+
+
+def read_key():
+    ch = sys.stdin.read(1)
+    if ch == "\x1b":
+        r, _, _ = select.select([sys.stdin], [], [], 0.03)
+        if r:
+            seq = sys.stdin.read(2)
+            return {"[A": "UP", "[B": "DOWN", "[C": "RIGHT", "[D": "LEFT"}.get(seq, "ESC")
+        return "ESC"
+    return ch
+
+
+def step_rate(rate, delta):
+    if delta < 0:
+        prev = [x for x in RATES_MS if x < rate]
+        return prev[-1] if prev else RATES_MS[0]
+    nxt = [x for x in RATES_MS if x > rate]
+    return nxt[0] if nxt else RATES_MS[-1]
+
+
+def main():
+    global OLD_TTY
+    cfg = load_config()
+
+    parser = argparse.ArgumentParser(description="sysline — terminal hardware monitor")
+    parser.add_argument("-t", "--theme", choices=THEME_NAMES, default=cfg["theme"])
+    parser.add_argument("-b", "--bar", choices=BAR_NAMES, default=cfg["bar"])
+    parser.add_argument("-g", "--graph", choices=GRAPH_MODES, default=cfg["graph"])
+    parser.add_argument("-i", "--interval", type=int, default=cfg["rate"])
+    parser.add_argument("-l", "--lang", choices=list(STRINGS.keys()), default=cfg["lang"])
+    args = parser.parse_args()
+
+    cfg.update({
+        "theme": args.theme, "bar": args.bar, "graph": args.graph,
+        "rate": max(100, min(10000, args.interval)), "lang": args.lang
+    })
+
+    ui = {
+        "menu": False, "tab": 0, "paused": False,
+        "t_cur": THEME_NAMES.index(cfg["theme"]),
+        "b_cur": BAR_NAMES.index(cfg["bar"]),
+        "g_cur": GRAPH_MODES.index(cfg["graph"]),
+    }
+
+    cpu_hist = deque([0.0] * 240, maxlen=240)
+    gpu_hist = deque([0.0] * 240, maxlen=240)
+
+    psutil.cpu_percent(interval=None)
+    for _ in psutil.process_iter(["cpu_percent"]):
+        pass
+    time.sleep(0.2)
+
+    if sys.stdin.isatty():
+        fd = sys.stdin.fileno()
+        OLD_TTY = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+
+    sys.stdout.write("\033[?1049h\033[?25l")
+    sys.stdout.flush()
+    state = collect()
+
+    try:
+        while True:
+            if not ui["paused"]:
+                state = collect()
+                cpu_hist.append(state["cpu_u"])
+                gpu_hist.append(state["gpu_u"] if state["gpu_u"] is not None else 0.0)
+
+            draw(state, cpu_hist, gpu_hist, cfg, ui)
+            deadline = time.monotonic() + (cfg["rate"] / 1000.0)
+
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if not sys.stdin.isatty():
+                    time.sleep(rem)
+                    break
+
+                r, _, _ = select.select([sys.stdin], [], [], rem)
+                if not r:
+                    continue
+
+                k = read_key()
+                if k in ("l", "L", "д", "Д"):
+                    cfg["lang"] = "ru" if cfg["lang"] == "en" else "en"
+                    save_config(cfg)
+                elif k in ("+", "="):
+                    cfg["height"] = min(8, cfg["height"] + 1)
+                    save_config(cfg)
+                elif k in ("-", "_"):
+                    cfg["height"] = max(1, cfg["height"] - 1)
+                    save_config(cfg)
+                elif k in ("[", "{", "<", ",", "х", "Х", "б", "Б"):
+                    cfg["rate"] = step_rate(cfg["rate"], -1)
+                    save_config(cfg)
+                    deadline = min(deadline, time.monotonic() + (cfg["rate"] / 1000.0))
+                elif k in ("]", "}", ">", ".", "ъ", "Ъ", "ю", "Ю"):
+                    cfg["rate"] = step_rate(cfg["rate"], 1)
+                    save_config(cfg)
+                elif ui["menu"]:
+                    if k in ("LEFT", "RIGHT", "\t", "a", "A", "d", "D", "ф", "Ф", "в", "В"):
+                        ui["tab"] = 1 - ui["tab"]
+                    elif k in ("UP", "w", "W", "ц", "Ц"):
+                        if ui["tab"] == 0:
+                            ui["t_cur"] = (ui["t_cur"] - 1) % len(THEME_NAMES)
+                        else:
+                            ui["b_cur"] = (ui["b_cur"] - 1) % len(BAR_NAMES)
+                    elif k in ("DOWN", "s", "S", "ы", "Ы"):
+                        if ui["tab"] == 0:
+                            ui["t_cur"] = (ui["t_cur"] + 1) % len(THEME_NAMES)
+                        else:
+                            ui["b_cur"] = (ui["b_cur"] + 1) % len(BAR_NAMES)
+                    elif k in ("g", "G", "п", "П"):
+                        ui["g_cur"] = (ui["g_cur"] + 1) % len(GRAPH_MODES)
+                    elif k in ("\r", "\n", " "):
+                        cfg["theme"] = THEME_NAMES[ui["t_cur"]]
+                        cfg["bar"] = BAR_NAMES[ui["b_cur"]]
+                        cfg["graph"] = GRAPH_MODES[ui["g_cur"]]
+                        save_config(cfg)
+                        ui["menu"] = False
+                    elif k in ("ESC", "t", "T", "е", "Е", "q", "Q", "й", "Й"):
+                        ui["menu"] = False
+                    elif k.isdigit():
+                        idx = int(k) - 1
+                        if ui["tab"] == 0 and 0 <= idx < len(THEME_NAMES):
+                            ui["t_cur"] = idx
+                            cfg["theme"] = THEME_NAMES[idx]
+                            save_config(cfg)
+                            ui["menu"] = False
+                        elif ui["tab"] == 1 and 0 <= idx < len(BAR_NAMES):
+                            ui["b_cur"] = idx
+                            cfg["bar"] = BAR_NAMES[idx]
+                            save_config(cfg)
+                            ui["menu"] = False
+                else:
+                    if k in ("t", "T", "е", "Е", "\t"):
+                        ui["t_cur"] = THEME_NAMES.index(cfg["theme"])
+                        ui["b_cur"] = BAR_NAMES.index(cfg["bar"])
+                        ui["g_cur"] = GRAPH_MODES.index(cfg["graph"])
+                        ui["menu"] = True
+                    elif k == " ":
+                        ui["paused"] = not ui["paused"]
+                    elif k in ("q", "Q", "й", "Й", "ESC"):
+                        handle_exit()
+
+                draw(state, cpu_hist, gpu_hist, cfg, ui)
+    finally:
+        restore_tty()
+
+
+if __name__ == "__main__":
+    main()
