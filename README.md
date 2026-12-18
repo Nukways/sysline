@@ -57,4 +57,4 @@ Settings changed inside the UI are automatically saved to `~/.config/sysline/con
 
 ## License
 
-MIT
+[MIT](LICENSE)
