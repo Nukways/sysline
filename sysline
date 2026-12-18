@@ -17,7 +17,7 @@ import psutil
 
 IGNORED_PROCS = {
     "systemd", "kthreadd", "kworker", "ksoftirqd", "migration",
-    "rcu_sched", "dbus-daemon", "pipewire", "wireplumber",
+    "rcu_sched", "dbus-daemon", "pipewire", "pipewire-pulse", "wireplumber",
     "Xorg", "Xwayland", "kwin_wayland", "plasmashell", "Hyprland",
     "gnome-shell", "gvfsd", "udisksd", "polkitd", "python3", "sysline",
     "sd-pam", "at-spi-bus-launcher", "xdg-desktop-portal", "nvtop"
@@ -319,7 +319,7 @@ def get_top_gpu_proc():
                     sm = int(parts[3]) if parts[3].isdigit() else 0
                     fb = int(parts[7]) if parts[7].isdigit() else 0
                     cmd = parts[8]
-                    if cmd not in IGNORED_PROCS and (sm > 0 or fb > 0):
+                    if cmd != "-" and cmd not in IGNORED_PROCS and (sm > 0 or fb > 0):
                         score = sm * 10000 + fb
                         if score > best_score:
                             best_score = score

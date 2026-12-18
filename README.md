@@ -2,6 +2,8 @@
 
 Lightweight, real-time terminal hardware monitor for Linux written in Python.
 
+![sysline preview](preview.png)
+
 Tracks CPU load, frequency, temperature, GPU utilization/VRAM, RAM/Swap usage, and identifies the exact user-space applications consuming the most CPU, GPU, and memory—filtering out background kernel and system daemons.
 
 ## Features
@@ -26,7 +28,7 @@ paru -S sysline
 ### Manual
 
 ```bash
-git clone https://github.com
+git clone https://github.com/Nukways/sysline.git
 cd sysline
 sudo install -Dm755 sysline /usr/bin/sysline
 ```
